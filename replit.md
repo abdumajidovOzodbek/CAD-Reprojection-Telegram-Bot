@@ -41,7 +41,8 @@ The bot itself is a standalone Python service:
 - The bot uses long polling rather than webhooks, so Railway does not need a public webhook endpoint.
 - The requested source CRS is always assigned with override semantics; CAD metadata cannot silently change the known local coordinate system.
 - LineString and MultiLineString features are converted into filled polygons; closed linework is polygonized and open lines use a configurable source-unit buffer.
-- Mixed CAD geometry types are written as separate homogeneous Shapefiles in one ZIP because the Shapefile format cannot safely store mixed geometry types.
+- Mixed CAD geometry types are written as separate homogeneous Shapefiles in one ZIP because the Shapefile format cannot safely store mixed geometry types. Single and multi-part polygons are the exception: they are written together, as MultiPolygon, since the format stores both identically and splitting them would scatter one drawing's polygons across two files.
+- Invalid polygons from multi-loop CAD entities are repaired with `make_valid`, not autofix's `buffer(0)`: buffer(0) resolves a stray ring by deleting that part, which silently loses area, while `make_valid` keeps every part and leaves genuine holes as holes.
 - All processing occurs inside a temporary directory and the archive is sent before that directory is removed.
 
 ## Product

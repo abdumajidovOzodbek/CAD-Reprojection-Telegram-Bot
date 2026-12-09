@@ -19,6 +19,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import fiona
 import geopandas as gpd
 import pandas as pd
+from shapely import make_valid
+from shapely.geometry import GeometryCollection, MultiPolygon, Polygon
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import polygonize
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -700,6 +702,108 @@ def _convert_lines_to_polygons(frame: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     return converted.set_geometry(geometry_name)
 
 
+def _polygonal_parts(geometry: BaseGeometry | None) -> list[Polygon]:
+    """Flatten any geometry into its constituent polygons, dropping the rest."""
+    if geometry is None or geometry.is_empty:
+        return []
+    if isinstance(geometry, Polygon):
+        return [geometry]
+    if isinstance(geometry, (MultiPolygon, GeometryCollection)):
+        parts: list[Polygon] = []
+        for part in geometry.geoms:
+            parts.extend(_polygonal_parts(part))
+        return parts
+    return []
+
+
+def _repair_polygon(geometry: BaseGeometry) -> BaseGeometry | None:
+    """Return a valid polygon keeping every part, or None if nothing is left."""
+    if geometry is None or geometry.is_empty:
+        return geometry
+    if geometry.geom_type not in POLYGON_GEOMETRY_TYPES or geometry.is_valid:
+        return geometry
+
+    parts = [part for part in _polygonal_parts(make_valid(geometry)) if not part.is_empty]
+    if not parts:
+        return None
+    if len(parts) == 1:
+        return parts[0]
+    return MultiPolygon(parts)
+
+
+def _repair_polygons(frame: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """Make CAD polygons OGC-valid without losing any of their parts.
+
+    GDAL's DXF reader turns a HATCH entity's boundary loops into a single
+    polygon: the first loop becomes the shell and every later loop a hole, even
+    when a loop lies outside the shell and is really a separate part. The
+    result is invalid, and its area is the shell minus those stray loops, so a
+    two-loop hatch reads 26.28 m² where the drawing holds 85.56 m².
+
+    make_valid reinterprets the rings and keeps every part, so the hatch
+    becomes a two-part MultiPolygon of the right area while a loop genuinely
+    inside another stays a hole. autofix's buffer(0) repair is not used here
+    because it resolves the same ring conflict by deleting the stray parts.
+    """
+    if frame.empty:
+        return frame
+
+    geometry_name = frame.geometry.name
+    polygon_mask = frame.geometry.geom_type.isin(POLYGON_GEOMETRY_TYPES)
+    if not polygon_mask.any():
+        return frame
+
+    invalid_mask = polygon_mask & ~frame.geometry.is_valid
+    invalid_count = int(invalid_mask.sum())
+    if not invalid_count:
+        return frame
+
+    kept_positions: list[int] = []
+    repaired: list[BaseGeometry] = []
+    dropped = 0
+    for position, geometry in enumerate(frame.geometry):
+        if not bool(invalid_mask.iloc[position]):
+            kept_positions.append(position)
+            repaired.append(geometry)
+            continue
+        fixed = _repair_polygon(geometry)
+        if fixed is None:
+            dropped += 1
+            continue
+        kept_positions.append(position)
+        repaired.append(fixed)
+
+    LOGGER.info(
+        "Repaired %d invalid polygon(s)%s",
+        invalid_count - dropped,
+        f", dropped {dropped} with no polygonal area" if dropped else "",
+    )
+
+    result = frame.iloc[kept_positions].reset_index(drop=True).copy()
+    result[geometry_name] = gpd.GeoSeries(repaired, index=result.index, crs=frame.crs)
+    return result.set_geometry(geometry_name)
+
+
+def _as_multipolygons(frame: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """Promote every Polygon to a one-part MultiPolygon.
+
+    One Shapefile holds one geometry type, so a drawing that mixes single and
+    multi-part polygons would otherwise be split across two files. The
+    Shapefile polygon type stores both forms identically, so promoting keeps
+    multi-part features whole and still writes one file.
+    """
+    geometry_name = frame.geometry.name
+    promoted = [
+        geometry
+        if geometry.geom_type == "MultiPolygon"
+        else MultiPolygon([geometry])
+        for geometry in frame.geometry
+    ]
+    result = frame.copy()
+    result[geometry_name] = gpd.GeoSeries(promoted, index=result.index, crs=frame.crs)
+    return result.set_geometry(geometry_name)
+
+
 def _write_shapefiles(
     frame: gpd.GeoDataFrame, output_dir: Path, output_stem: str
 ) -> int:
@@ -719,20 +823,27 @@ def _write_shapefiles(
             "Only point, line, and polygon geometries can be exported to Shapefile."
         )
 
-    sorted_types = sorted(geometry_types)
-    if len(sorted_types) == 1:
-        output_names = {sorted_types[0]: output_stem}
-    else:
-        output_names = {
-            geometry_type: f"{output_stem}_{geometry_type.lower()}"
-            for geometry_type in sorted_types
-        }
+    # Single and multi-part polygons share one Shapefile, because the format
+    # stores them identically and splitting them would scatter one drawing's
+    # polygons across two files. Points and lines still get their own file
+    # each, since a Shapefile cannot mix those with polygons.
+    groups: list[tuple[str, gpd.GeoDataFrame]] = []
+    polygon_rows = frame.loc[frame.geometry.geom_type.isin(POLYGON_GEOMETRY_TYPES)]
+    if not polygon_rows.empty:
+        groups.append(("polygon", _as_multipolygons(polygon_rows)))
+    for geometry_type in sorted(geometry_types - POLYGON_GEOMETRY_TYPES):
+        groups.append(
+            (
+                geometry_type.lower(),
+                frame.loc[frame.geometry.geom_type == geometry_type],
+            )
+        )
 
     shapefile_count = 0
-    for geometry_type in sorted_types:
-        type_frame = frame.loc[frame.geometry.geom_type == geometry_type].copy()
-        type_frame = _prepare_for_shapefile(type_frame)
-        destination = output_dir / f"{output_names[geometry_type]}.shp"
+    for group_label, group_frame in groups:
+        stem = output_stem if len(groups) == 1 else f"{output_stem}_{group_label}"
+        type_frame = _prepare_for_shapefile(group_frame.copy())
+        destination = output_dir / f"{stem}.shp"
         try:
             type_frame.to_file(
                 destination,
@@ -743,7 +854,7 @@ def _write_shapefiles(
             )
         except (fiona.errors.DriverError, ValueError, OSError) as exc:
             raise ConversionError(
-                f"Could not write the {geometry_type} Shapefile."
+                f"Could not write the {group_label} Shapefile."
             ) from exc
         required_components = {".shp", ".shx", ".dbf", ".prj"}
         existing_components = {
@@ -754,7 +865,7 @@ def _write_shapefiles(
         if missing_components:
             missing = ", ".join(sorted(missing_components))
             raise ConversionError(
-                f"The {geometry_type} Shapefile is missing required component(s): {missing}."
+                f"The {group_label} Shapefile is missing required component(s): {missing}."
             )
         shapefile_count += 1
 
@@ -762,19 +873,26 @@ def _write_shapefiles(
 
 
 def _polygon_to_linestring(geometry: BaseGeometry) -> BaseGeometry:
-    """Convert polygon geometry to linestring (polyline) by extracting exterior ring."""
+    """Convert polygon geometry to polylines, one per ring.
+
+    Every part of a multi-part polygon and every hole contributes a ring, so a
+    multi-part feature and a plot with a courtyard both reach the DXF intact.
+    Non-polygon geometry is returned unchanged.
+    """
     from shapely.geometry import LineString, MultiLineString
-    
-    if geometry.geom_type == "Polygon":
-        # Return the exterior ring as a LineString
-        return LineString(geometry.exterior.coords)
-    elif geometry.geom_type == "MultiPolygon":
-        # Convert each polygon's exterior ring to a linestring
-        lines = [LineString(polygon.exterior.coords) for polygon in geometry.geoms]
-        return MultiLineString(lines)
-    else:
-        # If it's already a line or other type, return as-is
+
+    parts = _polygonal_parts(geometry)
+    if not parts:
         return geometry
+
+    rings: list[BaseGeometry] = []
+    for polygon in parts:
+        rings.append(LineString(polygon.exterior.coords))
+        rings.extend(LineString(interior.coords) for interior in polygon.interiors)
+
+    if len(rings) == 1:
+        return rings[0]
+    return MultiLineString(rings)
 
 
 def _read_shapefile_from_zip(zip_path: Path, work_dir: Path) -> gpd.GeoDataFrame:
@@ -855,7 +973,11 @@ def convert_zip_to_dxf(zip_path: Path, work_dir: Path) -> Path:
     
     if frame.empty:
         raise ConversionError("The Shapefile contains no valid geometries.")
-    
+
+    # Keep multi-part polygons whole and recover parts that an invalid ring
+    # arrangement would otherwise hide.
+    frame = _repair_polygons(frame)
+
     # Apply autofix geometry repair in current CRS before reprojection
     # DISABLED: Auto-correction only applies to /fix command
     # Regular conversions only filter geometry types
@@ -952,6 +1074,9 @@ def convert_and_package(input_path: Path, work_dir: Path) -> ConversionResult:
     frame = frame.loc[candidate_mask]
     if not frame.empty:
         frame = _convert_lines_to_polygons(frame)
+        # A HATCH with several boundary loops arrives as one invalid polygon;
+        # repair it before filtering so none of its parts are lost.
+        frame = _repair_polygons(frame)
 
     # Filter to keep only polygons - remove points, lines, and text
     polygon_mask = frame.geometry.geom_type.isin({"Polygon", "MultiPolygon"})
@@ -1440,6 +1565,7 @@ def _load_drawing_frame(input_path: Path, work_dir: Path) -> gpd.GeoDataFrame:
             raise ConversionError(f"Unsupported file type: {suffix}")
         
         frame = _convert_lines_to_polygons(frame)
+        frame = _repair_polygons(frame)
         return _filter_polygons(frame)
     except Exception as exc:
         if isinstance(exc, ConversionError):

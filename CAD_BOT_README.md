@@ -53,7 +53,16 @@ The bot includes `.shp`, `.shx`, `.dbf`, `.prj`, and `.cpg` components in the
 ZIP archive. CAD files can contain more than one geometry type, while one
 Shapefile must contain one geometry type. When that happens, the bot creates
 one correctly typed Shapefile per geometry type in the same ZIP so no features
-are silently discarded.
+are silently discarded. Single and multi-part polygons share one Shapefile,
+because the format stores them identically.
+
+A CAD entity can hold several closed loops at once, for example a hatch drawn
+over two separate areas. GDAL reads those loops as one polygon whose first
+loop is the shell and the rest are holes, which is invalid and understates the
+area whenever a loop lies outside the shell. The bot repairs such a polygon
+into a multi-part feature that keeps every loop, and a loop genuinely inside
+another still becomes a hole. This repair only reinterprets rings; it never
+moves a vertex, so it is not the `/fix` auto-correction.
 
 Temporary downloads and generated files are deleted automatically after the
 Telegram response is sent, including when processing fails.
