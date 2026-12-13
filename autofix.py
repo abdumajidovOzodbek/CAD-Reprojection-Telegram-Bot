@@ -243,6 +243,8 @@ class NeighbourReport:
     obstacle_count: int = 0
     fixes: list[ObstacleFix] = field(default_factory=list)
     z_was_dropped: bool = False
+    # Row position -> the number the user sees. See number_buildings.
+    building_numbers: dict[int, int] = field(default_factory=dict)
 
     @property
     def fixed(self) -> list[ObstacleFix]:
@@ -288,7 +290,8 @@ class NeighbourReport:
         if self.flagged:
             lines.append(f"⚠️ Conflicts left alone: {len(self.flagged)}")
             for fix in self.flagged:
-                lines.append(f"   • row {fix.row_index}: {fix.warning}")
+                label = building_label(fix.row_index, self.building_numbers)
+                lines.append(f"   • {label}: {fix.warning}")
         return lines
 
 
@@ -314,6 +317,8 @@ class SiblingReport:
     building_count: int = 0
     pairs: list[SiblingFix] = field(default_factory=list)
     z_was_dropped: bool = False
+    # Row position -> the number the user sees. See number_buildings.
+    building_numbers: dict[int, int] = field(default_factory=dict)
 
     @property
     def fixed(self) -> list[SiblingFix]:
@@ -333,19 +338,32 @@ class SiblingReport:
             lines.append("No buildings overlap each other")
             return lines
 
-        for pair in self.fixed:
-            lines.append(
-                f"Separated buildings {pair.kept_row} and {pair.trimmed_row}: "
-                f"{pair.overlap_area:.6f} m² overlap, {pair.max_width * 100:.2f} cm "
-                f"wide, trimmed off building {pair.trimmed_row}"
-            )
+        numbers = self.building_numbers
+        # What the user still has to do comes before what is already done.
         if self.flagged:
-            lines.append(f"⚠️ Overlaps left alone: {len(self.flagged)}")
+            lines.append(
+                f"⚠️ NOT fixed, please correct by hand: {len(self.flagged)}"
+            )
             for pair in self.flagged:
-                lines.append(
-                    f"   • buildings {pair.kept_row} and {pair.trimmed_row}: "
-                    f"{pair.warning}"
+                first, second = sorted(
+                    numbers.get(row, row) for row in (pair.kept_row, pair.trimmed_row)
                 )
+                lines.append(
+                    f"   • buildings {first} and {second}: "
+                    f"{pair.overlap_area:.3f} m² overlap, up to "
+                    f"{pair.max_width:.3f} m wide"
+                )
+            lines.append(
+                "   Too large to be a drawing mismatch, so these were not changed."
+            )
+        for pair in self.fixed:
+            trimmed = numbers.get(pair.trimmed_row, pair.trimmed_row)
+            first, second = sorted((numbers.get(pair.kept_row, pair.kept_row), trimmed))
+            lines.append(
+                f"Separated buildings {first} and {second}: "
+                f"{pair.overlap_area:.6f} m² overlap, {pair.max_width * 100:.2f} cm "
+                f"wide, trimmed off building {trimmed}"
+            )
         return lines
 
 
@@ -359,6 +377,8 @@ class AutofixReport:
     fixes: list[BuildingFix] = field(default_factory=list)
     # True when 3D input had to be flattened to keep the output layer uniform.
     z_was_dropped: bool = False
+    # Row position -> the number the user sees. See number_buildings.
+    building_numbers: dict[int, int] = field(default_factory=dict)
 
     @property
     def fixed(self) -> list[BuildingFix]:
@@ -405,7 +425,8 @@ class AutofixReport:
         if self.flagged:
             lines.append(f"⚠️ Not corrected: {len(self.flagged)}")
             for fix in self.flagged:
-                lines.append(f"   • building {fix.row_index}: {fix.warning}")
+                label = building_label(fix.row_index, self.building_numbers)
+                lines.append(f"   • {label}: {fix.warning}")
         if self.z_was_dropped:
             lines.append(
                 "Note: elevation (Z) values were removed so the exported layer "
@@ -500,6 +521,25 @@ def identify_plot_and_buildings(
         position for position in polygon_positions if position != plot_position
     ]
     return plot_position, buildings
+
+
+def number_buildings(frame: gpd.GeoDataFrame) -> dict[int, int]:
+    """Map each building's row position to the number shown to the user.
+
+    Buildings count from 1 in drawing order and the land plot is skipped, so
+    the numbers match what a person counts. The same numbers appear in the
+    report and in the exported attributes.
+    """
+    _, building_positions = identify_plot_and_buildings(frame)
+    return {
+        position: number for number, position in enumerate(building_positions, start=1)
+    }
+
+
+def building_label(row_index: int, numbers: dict[int, int]) -> str:
+    """Name a row for the user. Only the land plot has no building number."""
+    number = numbers.get(row_index)
+    return "land plot" if number is None else f"building {number}"
 
 
 def classify_building(
@@ -969,6 +1009,7 @@ def autofix_frame(
         plot_row_index=plot_position,
         plot_area=plot.area,
         building_count=len(building_positions),
+        building_numbers=number_buildings(frame),
     )
 
     result = frame.copy()
@@ -1103,7 +1144,9 @@ def resolve_neighbour_conflicts(
     plot_position, building_positions = identify_plot_and_buildings(frame)
 
     report = NeighbourReport(
-        plot_row_index=plot_position, obstacle_count=obstacle_count
+        plot_row_index=plot_position,
+        obstacle_count=obstacle_count,
+        building_numbers=number_buildings(frame),
     )
 
     result = frame.copy()
@@ -1165,7 +1208,9 @@ def resolve_sibling_overlaps(
 
     plot_position, building_positions = identify_plot_and_buildings(frame)
     report = SiblingReport(
-        plot_row_index=plot_position, building_count=len(building_positions)
+        plot_row_index=plot_position,
+        building_count=len(building_positions),
+        building_numbers=number_buildings(frame),
     )
 
     geometries = list(frame.geometry)

@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import subprocess
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -19,6 +20,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import fiona
 import geopandas as gpd
 import pandas as pd
+from pyproj import CRS
 from shapely import make_valid
 from shapely.geometry import GeometryCollection, MultiPolygon, Polygon
 from shapely.geometry.base import BaseGeometry
@@ -121,6 +123,16 @@ CHECKS_FOR_MODE = {
 
 POLYGON_GEOMETRY_TYPES = frozenset({"Polygon", "MultiPolygon"})
 
+# Attributes added to every /fix result (DBF names are limited to 10 characters).
+BUILDING_NUMBER_FIELD = "BLDG_NO"  # 1, 2, 3...; the land plot is 0
+# Added only when buildings were checked against each other. Each holds the
+# numbers of the other buildings involved, for example "2, 5".
+OVERLAP_FIXED_FIELD = "OVL_FIXED"
+OVERLAP_LEFT_FIELD = "OVL_LEFT"
+
+TELEGRAM_CAPTION_LIMIT = 1024
+TELEGRAM_MESSAGE_LIMIT = 4096
+
 
 @dataclass(frozen=True)
 class FixResult:
@@ -134,6 +146,7 @@ class FixResult:
     sibling_report: autofix.SiblingReport | None = None
     neighbour_violations: list[tuple[int, float]] = None
     sibling_violations: list[tuple[int, int, float]] = None
+    building_numbers: dict[int, int] = field(default_factory=dict)
 
     def __post_init__(self):
         if self.neighbour_violations is None:
@@ -895,6 +908,49 @@ def _polygon_to_linestring(geometry: BaseGeometry) -> BaseGeometry:
     return MultiLineString(rings)
 
 
+def _restore_local_crs(frame: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """Give a Shapefile in the local CRS back the datum shift its .prj lost.
+
+    The .prj format has no place for towgs84, so a file saved in SOURCE_CRS
+    comes back with the same projection but no shift to WGS 84. Treated as a
+    different CRS, it lands about 63 m away from where it belongs. The
+    coordinates themselves are right; only the label needs restoring.
+
+    A CRS that carries its own explicit shift is left alone.
+    """
+    if frame.crs is None or frame.crs.is_bound:
+        return frame
+
+    local = CRS.from_user_input(SOURCE_CRS)
+    found, expected = frame.crs.to_dict(), local.to_dict()
+    if found.get("proj") != expected["proj"] or found.get("units") != expected["units"]:
+        return frame
+
+    def ellipsoid(crs: CRS) -> tuple[float, float]:
+        return crs.ellipsoid.semi_major_metre, crs.ellipsoid.inverse_flattening
+
+    # Compared as numbers, since other software may round or rename things.
+    same_projection = all(
+        math.isclose(found.get(key, default), expected[key], rel_tol=0, abs_tol=tolerance)
+        for key, default, tolerance in (
+            ("lat_0", 0.0, 1e-9),
+            ("lon_0", 0.0, 1e-9),
+            ("k", 1.0, 1e-9),
+            ("x_0", 0.0, 1e-3),
+            ("y_0", 0.0, 1e-3),
+        )
+    )
+    same_ellipsoid = all(
+        math.isclose(a, b, rel_tol=0, abs_tol=1e-3)
+        for a, b in zip(ellipsoid(frame.crs), ellipsoid(local))
+    )
+    if not (same_projection and same_ellipsoid):
+        return frame
+
+    LOGGER.info("Restored the datum shift missing from a local CRS .prj file")
+    return frame.set_crs(SOURCE_CRS, allow_override=True)
+
+
 def _read_shapefile_from_zip(zip_path: Path, work_dir: Path) -> gpd.GeoDataFrame:
     """Extract and read Shapefile(s) from a ZIP archive."""
     import zipfile
@@ -938,7 +994,7 @@ def _read_shapefile_from_zip(zip_path: Path, work_dir: Path) -> gpd.GeoDataFrame
     frames: list[gpd.GeoDataFrame] = []
     for shp_file in valid_shp_files:
         try:
-            frame = gpd.read_file(shp_file)
+            frame = _restore_local_crs(gpd.read_file(shp_file))
             if not frame.empty:
                 frames.append(frame)
         except Exception as exc:
@@ -1471,10 +1527,15 @@ async def _process_flow(
                 chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT
             )
 
-        caption = build_caption(result)
-        # Telegram caption limit is 1024 characters
-        if len(caption) > 1024:
-            caption = caption[:1020] + "..."
+        report_text = build_caption(result)
+        # A long report goes out as its own message. Cutting it to fit the
+        # caption would hide which buildings still need fixing.
+        report_fits = len(report_text) <= TELEGRAM_CAPTION_LIMIT
+        caption = (
+            report_text
+            if report_fits
+            else f"{report_text.splitlines()[0]}\n\nFull report in the next message."
+        )
 
         await _send_document_with_retry(
             context.bot.send_document,
@@ -1484,6 +1545,11 @@ async def _process_flow(
             filename=result.archive_path.name,
             caption=caption,
         )
+        if not report_fits:
+            for chunk in _split_message(report_text):
+                await context.bot.send_message(
+                    chat_id=chat_id or message.chat_id, text=chunk
+                )
         await _edit_status(status_message, "Done.")
 
     except AutofixError as exc:
@@ -1624,6 +1690,72 @@ def _prepare_attributes(frame: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     return prepared
 
 
+def _split_message(text: str, limit: int = TELEGRAM_MESSAGE_LIMIT) -> list[str]:
+    """Split text on line breaks into chunks Telegram accepts."""
+    chunks: list[str] = []
+    current = ""
+    for line in text.splitlines():
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) > limit:
+            chunks.append(current)
+            candidate = line
+        current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _add_building_attributes(
+    frame: gpd.GeoDataFrame,
+    numbers: dict[int, int],
+    sibling_report: autofix.SiblingReport | None,
+    sibling_violations: list[tuple[int, int, float]],
+) -> gpd.GeoDataFrame:
+    """Write building numbers, and who overlapped whom, into the attributes."""
+    rows = range(len(frame))
+    values: dict[str, list[Any]] = {
+        BUILDING_NUMBER_FIELD: [numbers.get(row, 0) for row in rows]
+    }
+
+    if sibling_report is not None:
+        # Taken from the final check, so it describes the delivered geometry.
+        left = {frozenset((a, b)) for a, b, _ in sibling_violations}
+        fixed = {
+            frozenset((pair.kept_row, pair.trimmed_row))
+            for pair in sibling_report.fixed
+        } - left
+
+        def partners(row: int, pairs: set[frozenset[int]]) -> str:
+            others = {other for pair in pairs if row in pair for other in pair - {row}}
+            return ", ".join(str(number) for number in sorted(numbers[o] for o in others))
+
+        values[OVERLAP_FIXED_FIELD] = [partners(row, fixed) for row in rows]
+        values[OVERLAP_LEFT_FIELD] = [partners(row, left) for row in rows]
+
+    # A file this bot already produced carries these columns: replace them. A
+    # BLDG_NO that came from somewhere else is the user's data, so it is kept
+    # under another name.
+    result = frame.copy()
+    overlap_fields = {OVERLAP_FIXED_FIELD, OVERLAP_LEFT_FIELD}
+    is_own_output = overlap_fields <= set(result.columns)
+    if is_own_output:
+        result = result.drop(columns=list(overlap_fields))
+    if BUILDING_NUMBER_FIELD in result.columns:
+        if is_own_output or (
+            result[BUILDING_NUMBER_FIELD].tolist() == values[BUILDING_NUMBER_FIELD]
+        ):
+            result = result.drop(columns=BUILDING_NUMBER_FIELD)
+        else:
+            result = result.rename(
+                columns={BUILDING_NUMBER_FIELD: f"{BUILDING_NUMBER_FIELD}_IN"}
+            )
+
+    # First in the table, so they are visible and win any name clash.
+    for position, (name, column) in enumerate(values.items()):
+        result.insert(position, name, column, allow_duplicates=True)
+    return result
+
+
 def _merge_repairs(
     native: gpd.GeoDataFrame,
     fixed: gpd.GeoDataFrame,
@@ -1742,6 +1874,12 @@ def convert_with_autofix(
     if sibling_report is not None:
         sibling_violations = autofix.verify_no_sibling_overlap(reprojected, epsilon)
     
+    # Number the buildings so the report can be matched to the drawing
+    building_numbers = report.building_numbers
+    reprojected = _add_building_attributes(
+        reprojected, building_numbers, sibling_report, sibling_violations
+    )
+
     # Step 10: Export to Shapefile
     shapefile_dir = work_dir / "shapefiles"
     shapefile_dir.mkdir(exist_ok=True)
@@ -1768,6 +1906,7 @@ def convert_with_autofix(
         residual_violations=residual_violations,
         neighbour_violations=neighbour_violations,
         sibling_violations=sibling_violations,
+        building_numbers=building_numbers,
     )
 
 
@@ -1781,7 +1920,19 @@ def build_caption(result: FixResult) -> str:
         or (result.neighbour_report is not None and result.neighbour_report.changed_anything)
         or (result.sibling_report is not None and result.sibling_report.changed_anything)
     )
-    if has_changes:
+    needs_attention = bool(
+        result.report.flagged
+        or (result.neighbour_report is not None and result.neighbour_report.flagged)
+        or (result.sibling_report is not None and result.sibling_report.flagged)
+        or result.residual_violations
+        or result.neighbour_violations
+        or result.sibling_violations
+    )
+    if needs_attention and has_changes:
+        lines.append("⚠️ Partly corrected. Some problems need fixing by hand.")
+    elif needs_attention:
+        lines.append("⚠️ Not corrected. Some problems need fixing by hand.")
+    elif has_changes:
         lines.append("✅ Corrected and converted.")
     else:
         lines.append("ℹ️ Nothing to correct.")
@@ -1809,6 +1960,15 @@ def build_caption(result: FixResult) -> str:
         f"Output: {result.feature_count} polygons in {result.shapefile_count} "
         f"Shapefile(s) ({TARGET_CRS})."
     )
+    lines.append(
+        f"Building numbers are in the {BUILDING_NUMBER_FIELD} attribute "
+        "(0 = land plot)."
+    )
+    if result.sibling_report is not None and result.sibling_report.pairs:
+        lines.append(
+            f"{OVERLAP_LEFT_FIELD} = still overlaps these buildings, "
+            f"{OVERLAP_FIXED_FIELD} = was separated from these."
+        )
     
     # Residual violations
     if result.residual_violations:
@@ -1818,7 +1978,8 @@ def build_caption(result: FixResult) -> str:
             "and need manual review:"
         )
         for row_index, area in result.residual_violations:
-            lines.append(f"   • row {row_index}: {area:.6f} m² outside")
+            label = autofix.building_label(row_index, result.building_numbers)
+            lines.append(f"   • {label}: {area:.6f} m² outside")
     
     # Neighbour violations
     if result.neighbour_violations:
@@ -1828,16 +1989,32 @@ def build_caption(result: FixResult) -> str:
             "manual review:"
         )
         for row_index, area in result.neighbour_violations:
-            lines.append(f"   • row {row_index}: {area:.6f} m² overlapping")
+            label = autofix.building_label(row_index, result.building_numbers)
+            lines.append(f"   • {label}: {area:.6f} m² overlapping")
     
-    # Sibling violations
-    if result.sibling_violations:
+    # Sibling violations, minus the pairs the sibling report already listed
+    already_listed = set()
+    if result.sibling_report is not None:
+        already_listed = {
+            frozenset((pair.kept_row, pair.trimmed_row))
+            for pair in result.sibling_report.flagged
+        }
+    unlisted = [
+        violation
+        for violation in result.sibling_violations
+        if frozenset(violation[:2]) not in already_listed
+    ]
+    if unlisted:
         lines.append("")
         lines.append(
             "⚠️ Some buildings still overlap each other and need manual review:"
         )
-        for first, second, area in result.sibling_violations:
-            lines.append(f"   • buildings {first} and {second}: {area:.6f} m² overlapping")
+        for first, second, area in unlisted:
+            lines.append(
+                f"   • buildings {result.building_numbers.get(first, first)} and "
+                f"{result.building_numbers.get(second, second)}: "
+                f"{area:.6f} m² overlapping"
+            )
     
     return "\n".join(lines)
 
