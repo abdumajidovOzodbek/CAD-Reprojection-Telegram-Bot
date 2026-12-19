@@ -1,5 +1,31 @@
 # Performance Optimization Notes
 
+## Processing speed-ups (2026-12-19)
+
+Measured on real drawings; exported files are unchanged unless noted.
+
+| File | Before | After |
+|---|---|---|
+| 76-19.dxf topo sheet, 22 MB, 12,955 polygons | 18.1 s | 5.7 s |
+| дарах2.dxf, 149 buildings, `/fix` overlaps | 2.3 s | 0.4 s |
+| mup.dxf, `/fix` overlaps | 1.5 s | 0.3 s |
+
+- **GDAL access through pyogrio instead of Fiona.** Fiona builds a Python
+  object per feature; pyogrio reads whole columns at once (DXF read 17 s → 3.5 s).
+  Two behaviours of the old writer are kept on purpose: layers that mix 2D and
+  3D shapes are flattened to 2D, and empty columns such as `PaperSpace` stay
+  text fields.
+- **Spatial index for building-to-building checks.** Only buildings whose
+  bounding boxes touch are compared (about 300 pairs instead of 11,000 for 149
+  buildings). Tests compare the result against checking every pair.
+- **Open lines are skipped in one vectorised call** before polygonizing.
+- **ZIP compression level 1**: 0.9 s faster on a 20 MB Shapefile, 2% larger.
+- **Status edits and the upload indicator no longer block processing**, saving
+  Telegram round trips on every file.
+- **Authorization cache for approved users: 60 s → 10 min.** Approving or
+  revoking updates the cache immediately; only changes made directly in the
+  database take up to 10 minutes to apply.
+
 ## Recent Changes (2026-10-08)
 
 ### Network & Timeout Improvements

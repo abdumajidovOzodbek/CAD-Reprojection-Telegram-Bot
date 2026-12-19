@@ -1214,18 +1214,21 @@ def resolve_sibling_overlaps(
     )
 
     geometries = list(frame.geometry)
-    areas = {
-        position: _repair(geometries[position]).area
-        for position in building_positions
-    }
+    repaired = {position: _repair(geometries[position]) for position in building_positions}
+    areas = {position: geometry.area for position, geometry in repaired.items()}
     smallest_first = sorted(building_positions, key=lambda p: (areas[p], p))
+    # Trimming only shrinks a building, so the original bounding boxes still
+    # cover every settled shape and the index never hides a real overlap.
+    nearby = _bounding_box_neighbours(building_positions, repaired)
 
     settled: list[int] = []
     for position in smallest_first:
-        current = _repair(geometries[position])
+        current = repaired[position]
 
         for other_position in settled:
-            other = _repair(geometries[other_position])
+            if other_position not in nearby[position]:
+                continue
+            other = repaired[other_position]
             overlap = current.intersection(other)
             if overlap.is_empty or overlap.area <= config.residual_epsilon_m2:
                 continue
@@ -1264,6 +1267,7 @@ def resolve_sibling_overlaps(
             current = _repair(trimmed)
 
         geometries[position] = current
+        repaired[position] = current
         settled.append(position)
 
     geometries, report.z_was_dropped = harmonise_dimensions(geometries)
@@ -1283,19 +1287,44 @@ def verify_no_sibling_overlap(
 
     The land plot is excluded, since every building is expected to lie inside it.
     """
-    from itertools import combinations
-
     plot_position, building_positions = identify_plot_and_buildings(frame)
+    geometries = list(frame.geometry)
+    repaired = {position: _repair(geometries[position]) for position in building_positions}
+    nearby = _bounding_box_neighbours(building_positions, repaired)
+
     violations: list[tuple[int, int, float]] = []
-    for first, second in combinations(building_positions, 2):
-        overlap_area = (
-            _repair(frame.geometry.iloc[first])
-            .intersection(_repair(frame.geometry.iloc[second]))
-            .area
-        )
-        if overlap_area > epsilon:
-            violations.append((first, second, overlap_area))
+    for first in building_positions:
+        for second in sorted(nearby[first]):
+            if second <= first:
+                continue
+            overlap_area = repaired[first].intersection(repaired[second]).area
+            if overlap_area > epsilon:
+                violations.append((first, second, overlap_area))
     return violations
+
+
+def _bounding_box_neighbours(
+    positions: list[int], geometries: dict[int, BaseGeometry]
+) -> dict[int, set[int]]:
+    """For each position, the other positions whose bounding boxes touch it.
+
+    Buildings whose boxes are apart cannot overlap, so checking only these
+    pairs gives the same answer as checking all of them. On a 149-building
+    drawing that is about 300 pairs instead of 11,000.
+    """
+    from shapely import STRtree
+
+    neighbours: dict[int, set[int]] = {position: set() for position in positions}
+    if len(positions) < 2:
+        return neighbours
+    tree = STRtree([geometries[position] for position in positions])
+    first, second = tree.query(
+        [geometries[position] for position in positions], predicate="intersects"
+    )
+    for i, j in zip(first.tolist(), second.tolist()):
+        if i != j:
+            neighbours[positions[i]].add(positions[j])
+    return neighbours
 
 
 def verify_no_overlap(

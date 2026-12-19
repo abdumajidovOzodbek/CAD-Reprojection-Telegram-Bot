@@ -17,9 +17,11 @@ from pathlib import Path
 from typing import Any
 from zipfile import ZIP_DEFLATED, ZipFile
 
-import fiona
 import geopandas as gpd
+import numpy as np
 import pandas as pd
+import pyogrio
+import shapely
 from pyproj import CRS
 from shapely import make_valid
 from shapely.geometry import GeometryCollection, MultiPolygon, Polygon
@@ -48,6 +50,12 @@ SOURCE_CRS = (
     "+units=m +no_defs +type=crs"
 )
 TARGET_CRS = "EPSG:3857"
+# Vectorised GDAL access. Fiona builds a Python object per feature, which made
+# reading a 22 MB survey DXF take 17 s instead of 3.5 s.
+IO_ENGINE = "pyogrio"
+GDAL_ERRORS = (pyogrio.errors.DataSourceError, pyogrio.errors.DataLayerError)
+# Fastest deflate: on a 20 MB Shapefile it saves 0.9 s for a 2% larger ZIP.
+ZIP_COMPRESS_LEVEL = 1
 SUPPORTED_EXTENSIONS = {".dxf", ".dwg"}
 SUPPORTED_ZIP_EXTENSION = ".zip"
 SUPPORTED_GEOMETRY_TYPES = {
@@ -179,7 +187,10 @@ class AuthorizationCheckError(RuntimeError):
 
 # User authorization cache & per-user flow locks
 _AUTH_CACHE: dict[int, tuple[bool, float]] = {}
-_AUTH_CACHE_TRUE_TTL_SECONDS = 60.0
+# Approving or revoking a user updates this cache directly, so a long lifetime
+# only delays changes made to the database by hand. It saves a database round
+# trip, and waking an idle Neon database, on most messages.
+_AUTH_CACHE_TRUE_TTL_SECONDS = 600.0
 _AUTH_CACHE_FALSE_TTL_SECONDS = 5.0
 _USER_FLOW_LOCKS: dict[int, asyncio.Lock] = {}
 
@@ -583,13 +594,35 @@ def _prepare_for_shapefile(frame: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     return prepared
 
 
+def _null_columns_as_text(frame: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """Keep empty DXF columns as text, as they were before pyogrio.
+
+    pyogrio reads an all-empty integer column such as PaperSpace as float NaN,
+    which would turn the exported DBF field from text into a number and change
+    the file layout users already import.
+    """
+    empty = [
+        column
+        for column in frame.columns
+        if column != frame.geometry.name
+        and frame[column].dtype != object
+        and frame[column].isna().all()
+    ]
+    if not empty:
+        return frame
+    result = frame.copy()
+    for column in empty:
+        result[column] = pd.Series([None] * len(result), index=result.index, dtype=object)
+    return result
+
+
 def _read_dxf(dxf_path: Path) -> gpd.GeoDataFrame:
-    """Read every available DXF layer through Fiona-backed GeoPandas."""
+    """Read every available DXF layer through GDAL."""
     try:
-        layers = list(fiona.listlayers(str(dxf_path)))
-    except (fiona.errors.DriverError, ValueError) as exc:
+        layers = [str(name) for name, _ in pyogrio.list_layers(dxf_path)]
+    except (*GDAL_ERRORS, ValueError, OSError) as exc:
         raise ConversionError(
-            "The DXF file could not be opened by GDAL/Fiona. "
+            "The DXF file could not be opened by GDAL. "
             "Confirm that it is a valid vector DXF file."
         ) from exc
 
@@ -599,17 +632,17 @@ def _read_dxf(dxf_path: Path) -> gpd.GeoDataFrame:
     frames: list[gpd.GeoDataFrame] = []
     for layer in layers:
         try:
-            read_options: dict[str, Any] = {"driver": "DXF", "engine": "fiona"}
+            read_options: dict[str, Any] = {"driver": "DXF", "engine": IO_ENGINE}
             if layer is not None:
                 read_options["layer"] = layer
             layer_frame = gpd.read_file(dxf_path, **read_options)
-        except (fiona.errors.DriverError, ValueError, OSError) as exc:
+        except (*GDAL_ERRORS, ValueError, OSError) as exc:
             layer_label = f" layer {layer!r}" if layer is not None else ""
             raise ConversionError(
-                f"GDAL/Fiona could not read DXF{layer_label}."
+                f"GDAL could not read DXF{layer_label}."
             ) from exc
         if not layer_frame.empty:
-            frames.append(layer_frame)
+            frames.append(_null_columns_as_text(layer_frame))
 
     if not frames:
         raise ConversionError("The CAD file contains no vector features to reproject.")
@@ -685,28 +718,29 @@ def _convert_lines_to_polygons(frame: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     if not line_mask.any():
         return frame
 
+    # Open lines can never become polygons. Finding them in one vectorised call
+    # skips the per-line Python work, which on a survey sheet is most lines.
+    geometries = frame.geometry.values
+    closed_lines = np.flatnonzero(line_mask.to_numpy() & shapely.is_closed(geometries))
+
+    replacements: dict[int, list[BaseGeometry]] = {}
+    for pos in closed_lines.tolist():
+        polygons = _line_to_polygons(geometries[pos])
+        if polygons:
+            replacements[pos] = polygons
+    if not replacements:
+        return frame
+
     source_positions: list[int] = []
     new_geometries: list[BaseGeometry] = []
-    changed = False
-
-    for pos, (gtype, geometry) in enumerate(zip(geom_types, frame.geometry)):
-        if geometry is None or gtype not in {"LineString", "MultiLineString"}:
+    for pos, geometry in enumerate(geometries):
+        polygons = replacements.get(pos)
+        if polygons is None:
             source_positions.append(pos)
             new_geometries.append(geometry)
-            continue
-
-        polygons = _line_to_polygons(geometry)
-        if polygons:
-            changed = True
-            for polygon in polygons:
-                source_positions.append(pos)
-                new_geometries.append(polygon)
         else:
-            source_positions.append(pos)
-            new_geometries.append(geometry)
-
-    if not changed:
-        return frame
+            source_positions.extend([pos] * len(polygons))
+            new_geometries.extend(polygons)
 
     converted = frame.iloc[source_positions].reset_index(drop=True).copy()
     converted[geometry_name] = gpd.GeoSeries(
@@ -817,6 +851,27 @@ def _as_multipolygons(frame: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     return result.set_geometry(geometry_name)
 
 
+def _uniform_dimensions(frame: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """Flatten to 2D when only some geometries carry elevation.
+
+    A Shapefile layer is either 2D or 3D. Given a mix, pyogrio writes 3D and
+    fills the missing heights with GDAL's no-data value (about -9e30), which
+    readers show as real elevations. Flattening matches what the bot exported
+    before it used pyogrio. A layer that is entirely 3D keeps its heights.
+    """
+    has_z = frame.geometry.has_z
+    if not has_z.any() or has_z.all():
+        return frame
+    from shapely import force_2d
+
+    flattened = frame.copy()
+    geometry_name = frame.geometry.name
+    flattened[geometry_name] = gpd.GeoSeries(
+        force_2d(frame.geometry.values), index=frame.index, crs=frame.crs
+    )
+    return flattened.set_geometry(geometry_name)
+
+
 def _write_shapefiles(
     frame: gpd.GeoDataFrame, output_dir: Path, output_stem: str
 ) -> int:
@@ -855,17 +910,17 @@ def _write_shapefiles(
     shapefile_count = 0
     for group_label, group_frame in groups:
         stem = output_stem if len(groups) == 1 else f"{output_stem}_{group_label}"
-        type_frame = _prepare_for_shapefile(group_frame.copy())
+        type_frame = _prepare_for_shapefile(_uniform_dimensions(group_frame.copy()))
         destination = output_dir / f"{stem}.shp"
         try:
             type_frame.to_file(
                 destination,
                 driver="ESRI Shapefile",
-                engine="fiona",
+                engine=IO_ENGINE,
                 index=False,
                 encoding="UTF-8",
             )
-        except (fiona.errors.DriverError, ValueError, OSError) as exc:
+        except (*GDAL_ERRORS, ValueError, OSError) as exc:
             raise ConversionError(
                 f"Could not write the {group_label} Shapefile."
             ) from exc
@@ -994,7 +1049,7 @@ def _read_shapefile_from_zip(zip_path: Path, work_dir: Path) -> gpd.GeoDataFrame
     frames: list[gpd.GeoDataFrame] = []
     for shp_file in valid_shp_files:
         try:
-            frame = _restore_local_crs(gpd.read_file(shp_file))
+            frame = _restore_local_crs(gpd.read_file(shp_file, engine=IO_ENGINE))
             if not frame.empty:
                 frames.append(frame)
         except Exception as exc:
@@ -1068,9 +1123,9 @@ def convert_zip_to_dxf(zip_path: Path, work_dir: Path) -> Path:
         reprojected_geometry_only.to_file(
             intermediate_shp,
             driver="ESRI Shapefile",
-            engine="fiona",
+            engine=IO_ENGINE,
         )
-    except (fiona.errors.DriverError, ValueError, OSError) as exc:
+    except (*GDAL_ERRORS, ValueError, OSError) as exc:
         error_detail = str(exc)
         LOGGER.error(f"Failed to write intermediate shapefile: {error_detail}")
         raise ConversionError(
@@ -1158,7 +1213,9 @@ def convert_and_package(input_path: Path, work_dir: Path) -> ConversionResult:
     shapefile_count = _write_shapefiles(reprojected, shapefile_dir, output_stem)
 
     archive_path = work_dir / f"{output_stem}.zip"
-    with ZipFile(archive_path, "w", compression=ZIP_DEFLATED) as archive:
+    with ZipFile(
+        archive_path, "w", compression=ZIP_DEFLATED, compresslevel=ZIP_COMPRESS_LEVEL
+    ) as archive:
         for component in sorted(shapefile_dir.iterdir()):
             if component.is_file():
                 archive.write(component, arcname=component.name)
@@ -1330,6 +1387,42 @@ async def _edit_status(status_message: Any, text: str) -> None:
         await status_message.edit_text(text)
     except TelegramError:
         LOGGER.debug("Could not edit the Telegram status message", exc_info=True)
+
+
+async def _run_with_status(status_message: Any, text: str, func: Any, *args: Any) -> Any:
+    """Run blocking work in a thread while the status message updates.
+
+    The edit is a round trip to Telegram that the work does not depend on, so
+    the two run together. The edit is always finished before this returns or
+    raises, so a later status (an error, or "Done.") cannot be overwritten by it.
+    """
+    edit = asyncio.create_task(_edit_status(status_message, text))
+    try:
+        return await asyncio.to_thread(func, *args)
+    finally:
+        await edit
+
+
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
+
+
+def _show_uploading(context: ContextTypes.DEFAULT_TYPE, chat_id: int | None) -> None:
+    """Show "sending file" in the chat without waiting for Telegram to confirm."""
+    if chat_id is None:
+        return
+
+    async def send() -> None:
+        try:
+            await context.bot.send_chat_action(
+                chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT
+            )
+        except TelegramError:
+            LOGGER.debug("Could not send the upload chat action", exc_info=True)
+
+    task = asyncio.create_task(send())
+    # Keep a reference so the task is not garbage collected before it runs.
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
 
 
 async def fix_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1522,10 +1615,7 @@ async def _process_flow(
             )
             return
 
-        if chat_id is not None:
-            await context.bot.send_chat_action(
-                chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT
-            )
+        _show_uploading(context, chat_id)
 
         report_text = build_caption(result)
         # A long report goes out as its own message. Cutting it to fit the
@@ -1890,7 +1980,9 @@ def convert_with_autofix(
     
     # Step 11: Create ZIP archive
     archive_path = work_dir / f"{output_stem}.zip"
-    with ZipFile(archive_path, "w", compression=ZIP_DEFLATED) as archive:
+    with ZipFile(
+        archive_path, "w", compression=ZIP_DEFLATED, compresslevel=ZIP_COMPRESS_LEVEL
+    ) as archive:
         for component in sorted(shapefile_dir.iterdir()):
             if component.is_file():
                 archive.write(component, arcname=component.name)
@@ -2260,16 +2352,14 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
             # Process based on file type
             if is_zip_file:
-                await _edit_status(
+                dxf_path = await _run_with_status(
                     status_message,
                     "⚙️ Converting Shapefile polygons to DXF polylines...",
+                    convert_zip_to_dxf,
+                    input_path,
+                    work_dir,
                 )
-                dxf_path = await asyncio.to_thread(convert_zip_to_dxf, input_path, work_dir)
-
-                if chat_id is not None:
-                    await context.bot.send_chat_action(
-                        chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT
-                    )
+                _show_uploading(context, chat_id)
 
                 await _send_document_with_retry(
                     message.reply_document,
@@ -2284,16 +2374,14 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 await _edit_status(status_message, "Done.")
 
             else:
-                await _edit_status(
+                result = await _run_with_status(
                     status_message,
                     "⚙️ Converting CAD file and reprojecting...",
+                    convert_and_package,
+                    input_path,
+                    work_dir,
                 )
-                result = await asyncio.to_thread(convert_and_package, input_path, work_dir)
-
-                if chat_id is not None:
-                    await context.bot.send_chat_action(
-                        chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT
-                    )
+                _show_uploading(context, chat_id)
                 shapefile_label = (
                     "Shapefile" if result.shapefile_count == 1 else "Shapefiles"
                 )
